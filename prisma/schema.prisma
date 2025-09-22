@@ -1,3 +1,5 @@
+// prisma/schema.prisma
+
 generator client {
   provider = "prisma-client-js"
 }
@@ -7,28 +9,26 @@ datasource db {
   url      = env("DATABASE_URL")
 }
 
-model User {
-  id        Int      @id @default(autoincrement())
-  email     String   @unique
-  password  String
-  role      Role     @default(USER)
-  createdAt DateTime @default(now())
-  listings  Listing[]
+// ───────────────────────────────────────────────────────────────────────────────
+// ENUMS
+// ───────────────────────────────────────────────────────────────────────────────
+
+enum Role {
+  USER
+  DEALER
+  ADMIN
 }
 
-model Listing {
-  id          Int      @id @default(autoincrement())
-  title       String
-  type        ListingType
-  price       Decimal?    // for sale listings
-  rentPerDay  Decimal?    // for rentals
-  city        String
-  images      String[]    // array of image URLs
-  description String
-  ownerId     Int
-  owner       User     @relation(fields: [ownerId], references: [id])
-  createdAt   DateTime @default(now())
-  updatedAt   DateTime @updatedAt
+enum OtpChannel {
+  SMS
+  EMAIL
+}
+
+enum OtpPurpose {
+  REGISTER
+  LOGIN
+  RESET
+  VERIFY_CONTACT
 }
 
 enum ListingType {
@@ -36,8 +36,329 @@ enum ListingType {
   RENT
 }
 
-enum Role {
-  USER
-  DEALER
-  ADMIN
+enum ListingStatus {
+  DRAFT
+  PENDING // awaiting moderation
+  PUBLISHED
+  REJECTED
+  ARCHIVED
+  SOLD // marked sold (sale)
+  RENTED // currently rented (for rent)
+}
+
+enum FuelType {
+  PETROL
+  DIESEL
+  ELECTRIC
+  HYBRID
+  LPG
+  CNG
+  OTHER
+}
+
+enum Transmission {
+  MANUAL
+  AUTOMATIC
+  SEMI_AUTO
+}
+
+enum BodyType {
+  SEDAN
+  HATCHBACK
+  SUV
+  COUPE
+  CONVERTIBLE
+  WAGON
+  MINIVAN
+  PICKUP
+  VAN
+  OTHER
+}
+
+enum Drivetrain {
+  FWD
+  RWD
+  AWD
+  FOUR_WD
+}
+
+enum Condition {
+  NEW
+  USED
+}
+
+enum Currency {
+  TRY
+  USD
+  EUR
+  GBP
+}
+
+// For chat messages; extend later if needed
+enum MessageType {
+  TEXT
+  IMAGE
+  SYSTEM
+}
+
+enum BookingStatus {
+  PENDING
+  CONFIRMED
+  CANCELLED
+  COMPLETED
+}
+
+// ───────────────────────────────────────────────────────────────────────────────
+// USERS, DEALERS, OTP
+// ───────────────────────────────────────────────────────────────────────────────
+
+model User {
+  id            Int      @id @default(autoincrement())
+  name          String?
+  email         String?  @unique
+  mobile        String?  @unique // store E.164 when possible: +90..., +90 KKTC lines
+  password      String? // optional; OTP-first auth
+  role          Role     @default(USER)
+  emailVerified Boolean  @default(false)
+  createdAt     DateTime @default(now())
+  updatedAt     DateTime @updatedAt
+
+  // Relations
+  dealerProfile DealerProfile?
+  listings      Listing[]
+  otpRequests   OtpRequest[]
+  saved         SavedListing[]
+  sentMessages  ChatMessage[]  @relation("MessageSender")
+  buyerThreads  ChatThread[]   @relation("BuyerThreads")
+  sellerThreads ChatThread[]   @relation("SellerThreads")
+  bookings      Booking[]      @relation("RenterBookings")
+
+  // Back-relation for admin moderation actions
+  adminModerationActions ModerationAction[] @relation("AdminModerationActions")
+
+  @@index([role])
+}
+
+model DealerProfile {
+  id          Int     @id @default(autoincrement())
+  userId      Int     @unique
+  companyName String
+  taxNumber   String? // optional KKTC vergi no
+  city        String?
+  address     String?
+  verified    Boolean @default(false)
+
+  user User @relation(fields: [userId], references: [id])
+}
+
+// OTP requests are contact-first (email or mobile). We may not know userId at request time.
+model OtpRequest {
+  id         Int        @id @default(autoincrement())
+  contact    String // email or mobile number
+  channel    OtpChannel
+  purpose    OtpPurpose
+  code       String // 6-digit string typically
+  expiresAt  DateTime
+  consumedAt DateTime?
+  attempts   Int        @default(0)
+  ip         String?
+  userId     Int? // set if known; not required
+  createdAt  DateTime   @default(now())
+
+  user User? @relation(fields: [userId], references: [id])
+
+  @@index([contact, purpose, expiresAt])
+  @@index([userId])
+  @@index([createdAt])
+}
+
+// ───────────────────────────────────────────────────────────────────────────────
+// LISTINGS (Cars) + SPECS + IMAGES + SAVED
+// ───────────────────────────────────────────────────────────────────────────────
+
+model Listing {
+  id          Int           @id @default(autoincrement())
+  title       String
+  type        ListingType
+  status      ListingStatus @default(DRAFT)
+  description String
+  city        String
+  district    String?
+  country     String        @default("KKTC")
+  latitude    Float?
+  longitude   Float?
+
+  // Pricing
+  currency        Currency @default(TRY)
+  price           Decimal? @db.Decimal(12, 2) // SALE price
+  rentPerDay      Decimal? @db.Decimal(12, 2) // RENT price/day
+  rentDeposit     Decimal? @db.Decimal(12, 2)
+  rentalMinDays   Int?
+  rentalMaxDays   Int?
+  rentalAvailable Boolean  @default(false)
+
+  // UX / promotion
+  isFeatured Boolean   @default(false)
+  views      Int       @default(0)
+  expiresAt  DateTime?
+
+  // Ownership
+  ownerId Int
+  owner   User @relation(fields: [ownerId], references: [id])
+
+  // Relations
+  specs             VehicleSpec?
+  images            ListingImage[]
+  savedBy           SavedListing[]
+  threads           ChatThread[]
+  bookings          Booking[]
+  moderationActions ModerationAction[] @relation("ListingModerationActions")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  // Common query accelerators
+  @@index([type, status, createdAt])
+  @@index([city])
+  @@index([currency, price])
+  @@index([ownerId])
+}
+
+// 1–1 vehicle specification per listing
+model VehicleSpec {
+  listingId     Int          @id
+  make          String
+  model         String
+  trim          String?
+  year          Int
+  mileage       Int? // store km numbers
+  mileageUnitKm Boolean      @default(true) // true => KM, false => miles (rare in KKTC)
+  engineCc      Int?
+  horsePower    Int?
+  fuel          FuelType
+  transmission  Transmission
+  body          BodyType
+  drivetrain    Drivetrain?
+  condition     Condition    @default(USED)
+  color         String?
+  doors         Int?
+  seats         Int?
+  vin           String?
+
+  features String[] // tags like ["sunroof","bluetooth"] (simple start)
+
+  listing Listing @relation(fields: [listingId], references: [id])
+
+  @@index([make, model, year])
+}
+
+// Ordered images for a listing
+model ListingImage {
+  id        Int     @id @default(autoincrement())
+  listingId Int
+  url       String
+  position  Int     @default(0) // for ordering
+  width     Int?
+  height    Int?
+  blurhash  String?
+
+  listing Listing @relation(fields: [listingId], references: [id])
+
+  @@index([listingId, position])
+}
+
+// Saved/Favorited listings
+model SavedListing {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  listingId Int
+  createdAt DateTime @default(now())
+
+  user    User    @relation(fields: [userId], references: [id])
+  listing Listing @relation(fields: [listingId], references: [id])
+
+  @@unique([userId, listingId])
+  @@index([createdAt])
+}
+
+// ───────────────────────────────────────────────────────────────────────────────
+// CHAT (Buyer ↔ Seller per listing)
+// ───────────────────────────────────────────────────────────────────────────────
+
+model ChatThread {
+  id          Int       @id @default(autoincrement())
+  listingId   Int
+  buyerId     Int // user who initiates
+  sellerId    Int // should equal listing.ownerId (snapshot)
+  createdAt   DateTime  @default(now())
+  updatedAt   DateTime  @updatedAt
+  lastMessage DateTime?
+
+  listing  Listing       @relation(fields: [listingId], references: [id])
+  buyer    User          @relation("BuyerThreads", fields: [buyerId], references: [id])
+  seller   User          @relation("SellerThreads", fields: [sellerId], references: [id])
+  messages ChatMessage[]
+
+  @@unique([listingId, buyerId, sellerId]) // prevent duplicate threads
+  @@index([listingId, createdAt])
+  @@index([buyerId])
+  @@index([sellerId])
+}
+
+model ChatMessage {
+  id        Int         @id @default(autoincrement())
+  threadId  Int
+  senderId  Int
+  type      MessageType @default(TEXT)
+  body      String
+  imageUrl  String?
+  createdAt DateTime    @default(now())
+  readAt    DateTime?
+
+  thread ChatThread @relation(fields: [threadId], references: [id])
+  sender User       @relation("MessageSender", fields: [senderId], references: [id])
+
+  @@index([threadId, createdAt])
+}
+
+// ───────────────────────────────────────────────────────────────────────────────
+// RENTAL BOOKINGS (optional for RENT listings)
+// ───────────────────────────────────────────────────────────────────────────────
+
+model Booking {
+  id         Int           @id @default(autoincrement())
+  listingId  Int
+  renterId   Int
+  startDate  DateTime
+  endDate    DateTime
+  totalPrice Decimal       @db.Decimal(12, 2)
+  currency   Currency      @default(TRY)
+  status     BookingStatus @default(PENDING)
+  createdAt  DateTime      @default(now())
+
+  listing Listing @relation(fields: [listingId], references: [id])
+  renter  User    @relation("RenterBookings", fields: [renterId], references: [id])
+
+  @@index([listingId, startDate, endDate])
+  @@index([renterId, createdAt])
+}
+
+// ───────────────────────────────────────────────────────────────────────────────
+// MODERATION (admin actions on listings)
+// ───────────────────────────────────────────────────────────────────────────────
+
+model ModerationAction {
+  id        Int           @id @default(autoincrement())
+  listingId Int
+  adminId   Int
+  action    ListingStatus // APPROVE => PUBLISHED, REJECTED, ARCHIVED, etc.
+  reason    String?
+  createdAt DateTime      @default(now())
+
+  // Named relations to match back-relations on Listing and User
+  listing Listing @relation("ListingModerationActions", fields: [listingId], references: [id])
+  admin   User    @relation("AdminModerationActions", fields: [adminId], references: [id])
+
+  @@index([listingId, createdAt])
+  @@index([adminId, createdAt])
 }
